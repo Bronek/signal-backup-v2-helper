@@ -244,6 +244,28 @@ function offsetVarintFields(fields, fieldNos, offset) {
   }
 }
 
+function decodePackedVarints(buffer) {
+  const values = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const read = readVarint(buffer, offset);
+    values.push(read.value);
+    offset = read.offset;
+  }
+  return values;
+}
+
+// repeated uint64 fields (e.g. member id lists) arrive packed (wire 2) from real
+// encoders, but may also appear unpacked (wire 0); remap ids in both encodings
+function offsetRepeatedVarintFields(fields, fieldNos, offset) {
+  offsetVarintFields(fields, fieldNos, offset);
+  for (const field of fields) {
+    if (field.wire === 2 && fieldNos.includes(field.field)) {
+      field.value = Buffer.concat(decodePackedVarints(field.value).map(value => writeVarint(add(value, offset))));
+    }
+  }
+}
+
 function offsetNestedFields(fields, fieldNos, offset, nestedCallback) {
   for (const field of fields) {
     if (field.wire === 2 && fieldNos.includes(field.field)) {
@@ -260,7 +282,7 @@ function offsetRecipient(payload, offsets) {
     offsetVarintFields(fields, [1], offsets.recipient);
     offsetNestedFields(fields, [4], offsets.recipient, distributionItem => {
       offsetNestedFields(distributionItem, [3], offsets.recipient, list => {
-        offsetVarintFields(list, [4], offsets.recipient);
+        offsetRepeatedVarintFields(list, [4], offsets.recipient);
         return list;
       });
       return distributionItem;
@@ -381,14 +403,14 @@ function offsetAdHocCall(payload, offsets) {
 
 function offsetNotificationProfile(payload, offsets) {
   return rewriteNested(payload, fields => {
-    offsetVarintFields(fields, [7], offsets.recipient);
+    offsetRepeatedVarintFields(fields, [7], offsets.recipient);
     return fields;
   });
 }
 
 function offsetChatFolder(payload, offsets) {
   return rewriteNested(payload, fields => {
-    offsetVarintFields(fields, [7, 8], offsets.recipient);
+    offsetRepeatedVarintFields(fields, [7, 8], offsets.recipient);
     return fields;
   });
 }
@@ -460,49 +482,54 @@ function chatRecipientIdFromRecord(record) {
   return firstField(parseMessage(payload.value), 2, 0)?.value;
 }
 
-function recipientKeyFromPayload(payload) {
+// all identity keys for a recipient, strongest first; a contact may be known
+// by different subsets of (aci, pni, e164, username) in different backups
+function recipientKeysFromPayload(payload) {
   const fields = parseMessage(payload);
   const contact = firstField(fields, 2, 2)?.value;
   if (contact) {
     const contactFields = parseMessage(contact);
+    const keys = [];
     const aci = firstField(contactFields, 1, 2)?.value;
-    if (aci?.length) return bytesKey('contact-aci', aci);
+    if (aci?.length) keys.push(bytesKey('contact-aci', aci));
     const pni = firstField(contactFields, 2, 2)?.value;
-    if (pni?.length) return bytesKey('contact-pni', pni);
+    if (pni?.length) keys.push(bytesKey('contact-pni', pni));
     const e164 = firstField(contactFields, 4, 0)?.value;
-    if (e164 != null) return `contact-e164:${e164.toString()}`;
+    if (e164 != null) keys.push(`contact-e164:${e164.toString()}`);
     const username = firstField(contactFields, 3, 2)?.value;
-    if (username?.length) return `contact-username:${username.toString('utf8')}`;
+    if (username?.length) keys.push(`contact-username:${username.toString('utf8')}`);
+    return keys;
   }
 
   const group = firstField(fields, 3, 2)?.value;
   if (group) {
     const masterKey = firstField(parseMessage(group), 1, 2)?.value;
-    if (masterKey?.length) return bytesKey('group-master', masterKey);
+    if (masterKey?.length) return [bytesKey('group-master', masterKey)];
   }
 
   const distribution = firstField(fields, 4, 2)?.value;
   if (distribution) {
     const distributionId = firstField(parseMessage(distribution), 1, 2)?.value;
-    if (distributionId?.length) return bytesKey('distribution', distributionId);
+    if (distributionId?.length) return [bytesKey('distribution', distributionId)];
   }
 
-  if (firstField(fields, 5, 2)) return 'self';
-  if (firstField(fields, 6, 2)) return 'release-notes';
+  if (firstField(fields, 5, 2)) return ['self'];
+  if (firstField(fields, 6, 2)) return ['release-notes'];
 
   const callLink = firstField(fields, 7, 2)?.value;
   if (callLink) {
     const rootKey = firstField(parseMessage(callLink), 1, 2)?.value;
-    if (rootKey?.length) return bytesKey('call-link-root', rootKey);
+    if (rootKey?.length) return [bytesKey('call-link-root', rootKey)];
   }
 
-  return undefined;
+  return [];
 }
 
-function recipientKeyFromRecord(record) {
-  const payload = framePayload(record);
-  if (payload?.field !== 2) return undefined;
-  return recipientKeyFromPayload(payload.value);
+function contactAciFromPayload(payload) {
+  const contact = firstField(parseMessage(payload), 2, 2)?.value;
+  if (!contact) return undefined;
+  const aci = firstField(parseMessage(contact), 1, 2)?.value;
+  return aci?.length ? Buffer.from(aci).toString('hex') : undefined;
 }
 
 function buildSemanticMaps(oldFrames, newFrames) {
@@ -511,12 +538,16 @@ function buildSemanticMaps(oldFrames, newFrames) {
   const chatOffset = ids.chat + 1000000n;
 
   const newRecipientByKey = new Map();
+  const newAciById = new Map();
   for (const record of newFrames.filter(item => frameKind(item) === 'recipient')) {
     const id = recipientIdFromRecord(record);
-    const key = recipientKeyFromRecord(record);
-    if (id != null && key) {
-      newRecipientByKey.set(key, id);
+    if (id == null) continue;
+    const payload = framePayload(record).value;
+    for (const key of recipientKeysFromPayload(payload)) {
+      if (!newRecipientByKey.has(key)) newRecipientByKey.set(key, id);
     }
+    const aci = contactAciFromPayload(payload);
+    if (aci) newAciById.set(id.toString(), aci);
   }
 
   const recipientMap = new Map();
@@ -524,8 +555,19 @@ function buildSemanticMaps(oldFrames, newFrames) {
   for (const record of oldFrames.filter(item => frameKind(item) === 'recipient')) {
     const id = recipientIdFromRecord(record);
     if (id == null) continue;
-    const key = recipientKeyFromRecord(record);
-    const existing = key ? newRecipientByKey.get(key) : undefined;
+    const payload = framePayload(record).value;
+    const oldAci = contactAciFromPayload(payload);
+    let existing;
+    for (const key of recipientKeysFromPayload(payload)) {
+      const candidate = newRecipientByKey.get(key);
+      if (candidate == null) continue;
+      // a weaker identifier (pni/e164/username) must not join two different
+      // accounts: if both sides know an aci and they disagree, keep them apart
+      const candidateAci = newAciById.get(candidate.toString());
+      if (!key.startsWith('contact-aci:') && oldAci && candidateAci && candidateAci !== oldAci) continue;
+      existing = candidate;
+      break;
+    }
     if (existing != null) {
       recipientMap.set(id.toString(), existing);
       oldDuplicateRecipientIds.add(id.toString());
@@ -634,6 +676,18 @@ function validateRepeatedReferences(fields, fieldNos, known, errors, label, fram
   for (const field of fields) {
     if (field.wire === 0 && fieldNos.includes(field.field)) {
       validateReference(field.value, known, errors, label, frameIndex);
+    }
+  }
+}
+
+// for repeated uint64 reference fields that real encoders emit packed (wire 2)
+function validatePackedReferences(fields, fieldNos, known, errors, label, frameIndex) {
+  validateRepeatedReferences(fields, fieldNos, known, errors, label, frameIndex);
+  for (const field of fields) {
+    if (field.wire === 2 && fieldNos.includes(field.field)) {
+      for (const value of decodePackedVarints(field.value)) {
+        validateReference(value, known, errors, label, frameIndex);
+      }
     }
   }
 }
@@ -747,7 +801,7 @@ function checkReferences(records) {
       if (id != null) known.recipients.add(id.toString());
       for (const distributionItem of fields.filter(field => field.field === 4 && field.wire === 2)) {
         for (const list of parseMessage(distributionItem.value).filter(field => field.field === 3 && field.wire === 2)) {
-          validateRepeatedReferences(parseMessage(list.value), [4], known.recipients, errors, 'distribution list member', i);
+          validatePackedReferences(parseMessage(list.value), [4], known.recipients, errors, 'distribution list member', i);
         }
       }
     } else if (payload.field === 3) {
@@ -761,9 +815,9 @@ function checkReferences(records) {
       const id = fields.find(field => field.field === 1 && field.wire === 0)?.value;
       if (id != null) known.calls.add(id.toString());
     } else if (payload.field === 7) {
-      validateRepeatedReferences(fields, [7], known.recipients, errors, 'notification profile allowed member', i);
+      validatePackedReferences(fields, [7], known.recipients, errors, 'notification profile allowed member', i);
     } else if (payload.field === 8) {
-      validateRepeatedReferences(fields, [7, 8], known.recipients, errors, 'chat folder recipient', i);
+      validatePackedReferences(fields, [7, 8], known.recipients, errors, 'chat folder recipient', i);
     }
   }
   return {

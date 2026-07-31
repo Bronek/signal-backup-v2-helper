@@ -244,6 +244,28 @@ function offsetVarintFields(fields, fieldNos, offset) {
   }
 }
 
+function decodePackedVarints(buffer) {
+  const values = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const read = readVarint(buffer, offset);
+    values.push(read.value);
+    offset = read.offset;
+  }
+  return values;
+}
+
+// repeated uint64 fields (e.g. member id lists) arrive packed (wire 2) from real
+// encoders, but may also appear unpacked (wire 0); remap ids in both encodings
+function offsetRepeatedVarintFields(fields, fieldNos, offset) {
+  offsetVarintFields(fields, fieldNos, offset);
+  for (const field of fields) {
+    if (field.wire === 2 && fieldNos.includes(field.field)) {
+      field.value = Buffer.concat(decodePackedVarints(field.value).map(value => writeVarint(add(value, offset))));
+    }
+  }
+}
+
 function offsetNestedFields(fields, fieldNos, offset, nestedCallback) {
   for (const field of fields) {
     if (field.wire === 2 && fieldNos.includes(field.field)) {
@@ -260,7 +282,7 @@ function offsetRecipient(payload, offsets) {
     offsetVarintFields(fields, [1], offsets.recipient);
     offsetNestedFields(fields, [4], offsets.recipient, distributionItem => {
       offsetNestedFields(distributionItem, [3], offsets.recipient, list => {
-        offsetVarintFields(list, [4], offsets.recipient);
+        offsetRepeatedVarintFields(list, [4], offsets.recipient);
         return list;
       });
       return distributionItem;
@@ -381,14 +403,14 @@ function offsetAdHocCall(payload, offsets) {
 
 function offsetNotificationProfile(payload, offsets) {
   return rewriteNested(payload, fields => {
-    offsetVarintFields(fields, [7], offsets.recipient);
+    offsetRepeatedVarintFields(fields, [7], offsets.recipient);
     return fields;
   });
 }
 
 function offsetChatFolder(payload, offsets) {
   return rewriteNested(payload, fields => {
-    offsetVarintFields(fields, [7, 8], offsets.recipient);
+    offsetRepeatedVarintFields(fields, [7, 8], offsets.recipient);
     return fields;
   });
 }
@@ -638,6 +660,18 @@ function validateRepeatedReferences(fields, fieldNos, known, errors, label, fram
   }
 }
 
+// for repeated uint64 reference fields that real encoders emit packed (wire 2)
+function validatePackedReferences(fields, fieldNos, known, errors, label, frameIndex) {
+  validateRepeatedReferences(fields, fieldNos, known, errors, label, frameIndex);
+  for (const field of fields) {
+    if (field.wire === 2 && fieldNos.includes(field.field)) {
+      for (const value of decodePackedVarints(field.value)) {
+        validateReference(value, known, errors, label, frameIndex);
+      }
+    }
+  }
+}
+
 function validateSendStatus(payload, known, errors, frameIndex) {
   const fields = parseMessage(payload);
   validateRepeatedReferences(fields, [1], known.recipients, errors, 'send status recipient', frameIndex);
@@ -747,7 +781,7 @@ function checkReferences(records) {
       if (id != null) known.recipients.add(id.toString());
       for (const distributionItem of fields.filter(field => field.field === 4 && field.wire === 2)) {
         for (const list of parseMessage(distributionItem.value).filter(field => field.field === 3 && field.wire === 2)) {
-          validateRepeatedReferences(parseMessage(list.value), [4], known.recipients, errors, 'distribution list member', i);
+          validatePackedReferences(parseMessage(list.value), [4], known.recipients, errors, 'distribution list member', i);
         }
       }
     } else if (payload.field === 3) {
@@ -761,9 +795,9 @@ function checkReferences(records) {
       const id = fields.find(field => field.field === 1 && field.wire === 0)?.value;
       if (id != null) known.calls.add(id.toString());
     } else if (payload.field === 7) {
-      validateRepeatedReferences(fields, [7], known.recipients, errors, 'notification profile allowed member', i);
+      validatePackedReferences(fields, [7], known.recipients, errors, 'notification profile allowed member', i);
     } else if (payload.field === 8) {
-      validateRepeatedReferences(fields, [7, 8], known.recipients, errors, 'chat folder recipient', i);
+      validatePackedReferences(fields, [7, 8], known.recipients, errors, 'chat folder recipient', i);
     }
   }
   return {

@@ -482,49 +482,54 @@ function chatRecipientIdFromRecord(record) {
   return firstField(parseMessage(payload.value), 2, 0)?.value;
 }
 
-function recipientKeyFromPayload(payload) {
+// all identity keys for a recipient, strongest first; a contact may be known
+// by different subsets of (aci, pni, e164, username) in different backups
+function recipientKeysFromPayload(payload) {
   const fields = parseMessage(payload);
   const contact = firstField(fields, 2, 2)?.value;
   if (contact) {
     const contactFields = parseMessage(contact);
+    const keys = [];
     const aci = firstField(contactFields, 1, 2)?.value;
-    if (aci?.length) return bytesKey('contact-aci', aci);
+    if (aci?.length) keys.push(bytesKey('contact-aci', aci));
     const pni = firstField(contactFields, 2, 2)?.value;
-    if (pni?.length) return bytesKey('contact-pni', pni);
+    if (pni?.length) keys.push(bytesKey('contact-pni', pni));
     const e164 = firstField(contactFields, 4, 0)?.value;
-    if (e164 != null) return `contact-e164:${e164.toString()}`;
+    if (e164 != null) keys.push(`contact-e164:${e164.toString()}`);
     const username = firstField(contactFields, 3, 2)?.value;
-    if (username?.length) return `contact-username:${username.toString('utf8')}`;
+    if (username?.length) keys.push(`contact-username:${username.toString('utf8')}`);
+    return keys;
   }
 
   const group = firstField(fields, 3, 2)?.value;
   if (group) {
     const masterKey = firstField(parseMessage(group), 1, 2)?.value;
-    if (masterKey?.length) return bytesKey('group-master', masterKey);
+    if (masterKey?.length) return [bytesKey('group-master', masterKey)];
   }
 
   const distribution = firstField(fields, 4, 2)?.value;
   if (distribution) {
     const distributionId = firstField(parseMessage(distribution), 1, 2)?.value;
-    if (distributionId?.length) return bytesKey('distribution', distributionId);
+    if (distributionId?.length) return [bytesKey('distribution', distributionId)];
   }
 
-  if (firstField(fields, 5, 2)) return 'self';
-  if (firstField(fields, 6, 2)) return 'release-notes';
+  if (firstField(fields, 5, 2)) return ['self'];
+  if (firstField(fields, 6, 2)) return ['release-notes'];
 
   const callLink = firstField(fields, 7, 2)?.value;
   if (callLink) {
     const rootKey = firstField(parseMessage(callLink), 1, 2)?.value;
-    if (rootKey?.length) return bytesKey('call-link-root', rootKey);
+    if (rootKey?.length) return [bytesKey('call-link-root', rootKey)];
   }
 
-  return undefined;
+  return [];
 }
 
-function recipientKeyFromRecord(record) {
-  const payload = framePayload(record);
-  if (payload?.field !== 2) return undefined;
-  return recipientKeyFromPayload(payload.value);
+function contactAciFromPayload(payload) {
+  const contact = firstField(parseMessage(payload), 2, 2)?.value;
+  if (!contact) return undefined;
+  const aci = firstField(parseMessage(contact), 1, 2)?.value;
+  return aci?.length ? Buffer.from(aci).toString('hex') : undefined;
 }
 
 function buildSemanticMaps(oldFrames, newFrames) {
@@ -533,12 +538,16 @@ function buildSemanticMaps(oldFrames, newFrames) {
   const chatOffset = ids.chat + 1000000n;
 
   const newRecipientByKey = new Map();
+  const newAciById = new Map();
   for (const record of newFrames.filter(item => frameKind(item) === 'recipient')) {
     const id = recipientIdFromRecord(record);
-    const key = recipientKeyFromRecord(record);
-    if (id != null && key) {
-      newRecipientByKey.set(key, id);
+    if (id == null) continue;
+    const payload = framePayload(record).value;
+    for (const key of recipientKeysFromPayload(payload)) {
+      if (!newRecipientByKey.has(key)) newRecipientByKey.set(key, id);
     }
+    const aci = contactAciFromPayload(payload);
+    if (aci) newAciById.set(id.toString(), aci);
   }
 
   const recipientMap = new Map();
@@ -546,8 +555,19 @@ function buildSemanticMaps(oldFrames, newFrames) {
   for (const record of oldFrames.filter(item => frameKind(item) === 'recipient')) {
     const id = recipientIdFromRecord(record);
     if (id == null) continue;
-    const key = recipientKeyFromRecord(record);
-    const existing = key ? newRecipientByKey.get(key) : undefined;
+    const payload = framePayload(record).value;
+    const oldAci = contactAciFromPayload(payload);
+    let existing;
+    for (const key of recipientKeysFromPayload(payload)) {
+      const candidate = newRecipientByKey.get(key);
+      if (candidate == null) continue;
+      // a weaker identifier (pni/e164/username) must not join two different
+      // accounts: if both sides know an aci and they disagree, keep them apart
+      const candidateAci = newAciById.get(candidate.toString());
+      if (!key.startsWith('contact-aci:') && oldAci && candidateAci && candidateAci !== oldAci) continue;
+      existing = candidate;
+      break;
+    }
     if (existing != null) {
       recipientMap.set(id.toString(), existing);
       oldDuplicateRecipientIds.add(id.toString());
